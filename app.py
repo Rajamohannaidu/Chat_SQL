@@ -1,0 +1,106 @@
+import streamlit as st
+from pathlib import Path
+import sqlite3
+
+# ── Fix 1: create_sql_agent moved to langchain_classic in v1 ─────────────────
+from langchain_classic.agents import create_sql_agent, AgentType
+from langchain_classic.agents.agent_toolkits import SQLDatabaseToolkit
+from langchain_classic.callbacks import StreamlitCallbackHandler
+
+# ── Fix 2: SQLDatabase moved to langchain_classic in v1 ──────────────────────
+from langchain_classic.sql_database import SQLDatabase
+
+from sqlalchemy import create_engine
+from langchain_groq import ChatGroq
+
+# ── Fix 3: Decommissioned model replaced ─────────────────────────────────────
+# Llama3-8b-8192 → llama-3.1-8b-instant
+
+st.set_page_config(page_title="LangChain: Chat with SQL DB", page_icon="🦜")
+st.title("🦜 LangChain: Chat with SQL DB")
+
+LOCALDB = "USE_LOCALDB"
+MYSQL   = "USE_MYSQL"
+
+radio_opt = ["Use SQLite 3 Database - Student.db", "Connect to your MySQL Database"]
+selected_opt = st.sidebar.radio(label="Choose the DB to chat with", options=radio_opt)
+
+mysql_host = mysql_user = mysql_password = mysql_db = None
+
+if radio_opt.index(selected_opt) == 1:
+    db_uri      = MYSQL
+    mysql_host  = st.sidebar.text_input("MySQL Host")
+    mysql_user  = st.sidebar.text_input("MySQL User")
+    mysql_password = st.sidebar.text_input("MySQL Password", type="password")
+    mysql_db    = st.sidebar.text_input("MySQL Database")
+else:
+    db_uri = LOCALDB
+
+api_key = st.sidebar.text_input(label="Groq API Key", type="password")
+
+if not api_key:
+    st.info("Please add your Groq API key in the sidebar.")
+    st.stop()
+
+if not db_uri:
+    st.info("Please select a database option.")
+    st.stop()
+
+# ── Fix 3: Updated model name + streaming=False to avoid Groq streaming issues
+llm = ChatGroq(
+    groq_api_key=api_key,
+    model_name="llama-3.1-8b-instant",   # replaces decommissioned Llama3-8b-8192
+    streaming=True                         # kept True — StreamlitCallbackHandler needs it
+)
+
+# ── Database connection ───────────────────────────────────────────────────────
+@st.cache_resource(ttl="2h")
+def configure_db(db_uri, mysql_host=None, mysql_user=None, mysql_password=None, mysql_db=None):
+    if db_uri == LOCALDB:
+        dbfilepath = (Path(__file__).parent / "student.db").absolute()
+        creator = lambda: sqlite3.connect(f"file:{dbfilepath}?mode=ro", uri=True)
+        return SQLDatabase(create_engine("sqlite:///", creator=creator))
+    elif db_uri == MYSQL:
+        if not (mysql_host and mysql_user and mysql_password and mysql_db):
+            st.error("Please provide all MySQL connection details.")
+            st.stop()
+        return SQLDatabase(
+            create_engine(
+                f"mysql+mysqlconnector://{mysql_user}:{mysql_password}@{mysql_host}/{mysql_db}"
+            )
+        )
+
+if db_uri == MYSQL:
+    db = configure_db(db_uri, mysql_host, mysql_user, mysql_password, mysql_db)
+else:
+    db = configure_db(db_uri)
+
+# ── Toolkit + Agent ───────────────────────────────────────────────────────────
+toolkit = SQLDatabaseToolkit(db=db, llm=llm)
+
+agent = create_sql_agent(
+    llm=llm,
+    toolkit=toolkit,
+    verbose=True,
+    agent_type=AgentType.ZERO_SHOT_REACT_DESCRIPTION,
+    handle_parsing_errors=True    # Fix 4: gracefully recover from parse errors
+)
+
+# ── Chat UI ───────────────────────────────────────────────────────────────────
+if "messages" not in st.session_state or st.sidebar.button("Clear message history"):
+    st.session_state["messages"] = [{"role": "assistant", "content": "How can I help you?"}]
+
+for msg in st.session_state.messages:
+    st.chat_message(msg["role"]).write(msg["content"])
+
+user_query = st.chat_input(placeholder="Ask anything from the database")
+
+if user_query:
+    st.session_state.messages.append({"role": "user", "content": user_query})
+    st.chat_message("user").write(user_query)
+
+    with st.chat_message("assistant"):
+        streamlit_callback = StreamlitCallbackHandler(st.container())
+        response = agent.run(user_query, callbacks=[streamlit_callback])
+        st.session_state.messages.append({"role": "assistant", "content": response})
+        st.write(response)
